@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -47,6 +49,7 @@ type fake struct {
 	cut    atomic.Bool // the next audio request sends a third and drops
 	slow   atomic.Bool // audio comes 64 KB at a time
 	auth   atomic.Bool // File answers 401
+	down   atomic.Bool // File can't reach Qobuz
 	ranges []string
 	covers atomic.Int32
 }
@@ -54,6 +57,9 @@ type fake struct {
 func (f *fake) File(ctx context.Context, id string, quality int) (*qobuz.File, error) {
 	if f.auth.Load() {
 		return nil, &qobuz.Error{Status: 401, Message: "User authentication is required"}
+	}
+	if f.down.Load() {
+		return nil, &url.Error{Op: "Get", URL: "https://www.qobuz.com/api.json/0.2/track/getFileUrl", Err: syscall.ECONNREFUSED}
 	}
 	if quality == qobuz.MP3 {
 		return &qobuz.File{URL: f.srv.URL + "/mp3/" + id, FormatID: 5, MimeType: "audio/mpeg"}, nil
@@ -268,5 +274,89 @@ func TestWholePartStartsAgain(t *testing.T) {
 	check(t, c.Files("album-al1")["8"], f.file)
 	if r := f.ranges[before:]; len(r) != 2 || r[0] != fmt.Sprintf("bytes=%d-", len(f.file)) || r[1] != "" {
 		t.Fatalf("ranges %q", r)
+	}
+}
+
+// The network failing (a router restarting) uses up no tries: the queue waits, longer each time,
+// and the track downloads once it's back, however many failures came first.
+func TestNetworkFailuresWait(t *testing.T) {
+	f, d, c, _ := setup(t)
+	f.down.Store(true)
+	d.Queue(Job{Ctx: "album-al1", Name: cache.Name("01", "Song 1", "1"), Track: track("1")})
+	d.Start()
+	wait(t, "network failures past the tries", func() bool { d.mu.Lock(); defer d.mu.Unlock(); return d.netFails > tries+1 })
+	if j := d.Job("album-al1", "1"); j == nil || j.State == Failed || j.tries != 0 {
+		t.Fatalf("counted against the track: %+v", j)
+	}
+	d.mu.Lock()
+	gap := time.Until(d.netUntil)
+	d.mu.Unlock()
+	if gap <= RetryAfter {
+		t.Fatalf("the queue waits %v after %d failures", gap, tries+2)
+	}
+	f.down.Store(false)
+	d.mu.Lock()
+	d.netUntil = time.Time{}
+	d.mu.Unlock()
+	d.Wake()
+	wait(t, "the download once the network is back", func() bool { return len(c.Files("album-al1")) == 1 })
+	// The file lands just before finish counts the download: wait for that, then for the reset.
+	wait(t, "the failures forgotten after a download", func() bool { d.mu.Lock(); defer d.mu.Unlock(); return d.netFails == 0 })
+}
+
+// A full Download Space holds the queue: nothing is deleted to make room, nothing downloads, and
+// Pending is false so the app can idle out. More space (or a removal) and Wake let it go on.
+func TestFullWaits(t *testing.T) {
+	f, d, c, _ := setup(t)
+	var limit atomic.Int64
+	limit.Store(100)
+	d.o.Limit = limit.Load
+	dir, _ := c.Folder("album-old")
+	os.MkdirAll(dir, 0o755)
+	kept := filepath.Join(dir, "01 Old [5].flac")
+	os.WriteFile(kept, make([]byte, 100), 0o644)
+	d.Queue(Job{Ctx: "album-al1", Name: cache.Name("01", "Song 1", "1"), Track: track("1")})
+	d.Start()
+	time.Sleep(200 * time.Millisecond)
+	if !d.Full() || d.Pending() || len(f.ranges) != 0 || len(c.Files("album-al1")) != 0 {
+		t.Fatalf("full %v, pending %v, %d requests", d.Full(), d.Pending(), len(f.ranges))
+	}
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatal("deleted to make room:", err)
+	}
+	limit.Store(1 << 30)
+	d.Wake()
+	// The file lands a moment before the cache counts it: wait for the count.
+	wait(t, "the download after more space", func() bool { used, n := c.Usage(); return n == 2 && used > 100 })
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatal("deleted after:", err)
+	}
+}
+
+// A queue from the card is checked: a job naming a folder outside the cache is dropped, and a
+// .part no queued job will resume is deleted. A job whose name leaves its folder fails.
+func TestBadJobs(t *testing.T) {
+	_, d, c, _ := setup(t)
+	jobs := []Job{{Ctx: "album-/../../..", Name: "01 A [1].flac", Track: track("1")}, {Ctx: "album-al1", Name: "02 B [2].flac", Track: track("2")}}
+	b, _ := json.Marshal(jobs)
+	os.WriteFile(d.queuePath(), b, 0o644)
+	os.WriteFile(d.partPath("2"), []byte("half"), 0o644)
+	os.WriteFile(d.partPath("8"), []byte("orphan"), 0o644)
+	os.WriteFile(d.partPath("8")+".json", []byte("{}"), 0o644)
+	d2 := New(d.o)
+	if got := d2.Jobs(); len(got) != 1 || got[0].Ctx != "album-al1" {
+		t.Fatalf("%+v", got)
+	}
+	if left, _ := os.ReadDir(filepath.Join(d.o.Dir, "partial")); len(left) != 1 || left[0].Name() != "2.part" {
+		t.Fatalf("partial: %v", left)
+	}
+	if d2.Queue(Job{Ctx: "../x", Name: "01 A [1].flac", Track: track("1")}) != 0 {
+		t.Fatal("queued a folder outside the cache")
+	}
+	d.Queue(Job{Ctx: "album-al1", Name: "../../01 Evil [3].flac", Track: track("3")})
+	d.Start()
+	wait(t, "the bad name to fail", func() bool { j := d.Job("album-al1", "3"); return j != nil && j.State == Failed })
+	if _, err := os.Stat(filepath.Join(filepath.Dir(c.Dir), "01 Evil [3].flac")); err == nil {
+		t.Fatal("written outside its folder")
 	}
 }

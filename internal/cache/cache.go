@@ -7,8 +7,8 @@
 //	liked/          "8270000000 Title [<id>].flac"  newest liked first, a name that never changes
 //
 // Each folder's .name holds what it is called on the Q2. A track's id is in its name, so the card
-// itself says what is downloaded; a track another folder has is copied, not downloaded again. The
-// folder holds at most Cap bytes: the oldest downloads go first.
+// itself says what is downloaded; a track another folder has is copied, not downloaded again.
+// Nothing here deletes a download to make room: once Download Space is full, downloads wait (dl).
 package cache
 
 import (
@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"q2-qobuz/internal/qobuz"
 )
 
 // Paths stay inside Q2 Pod's 256-byte songs_open buffer: /mnt/mmc/.qobuz/cache/ is 22 bytes, a
@@ -28,8 +30,23 @@ import (
 const MaxFile = 160
 
 type Cache struct {
-	Dir string
-	mu  sync.Mutex
+	Dir  string
+	mu   sync.Mutex
+	dirs map[string]*Context // each folder's downloads, read from the card once, then kept up to date; nil until read
+}
+
+// Valid is a folder name the cache makes, liked, album-<id> or playlist-<id>: the only names that
+// reach a path, so no request can name a folder outside Dir.
+func Valid(ctx string) bool {
+	if ctx == "liked" {
+		return true
+	}
+	for _, kind := range []string{"album-", "playlist-"} {
+		if id, ok := strings.CutPrefix(ctx, kind); ok {
+			return qobuz.ValidID(id)
+		}
+	}
+	return false
 }
 
 var fat = strings.NewReplacer(": ", " - ", ":", "-", "/", "-", "\\", "-", "|", "-", "\"", "'",
@@ -101,15 +118,25 @@ func TrackID(name string) string {
 // Stem is a track's file name or path without its .flac or .mp3.
 func Stem(name string) string { return strings.TrimSuffix(strings.TrimSuffix(name, ".flac"), ".mp3") }
 
-func (c *Cache) Folder(ctx string) string { return filepath.Join(c.Dir, ctx) }
+// Folder is ctx's folder; ok is false, with no path, for a name Valid refuses.
+func (c *Cache) Folder(ctx string) (string, bool) {
+	if !Valid(ctx) {
+		return "", false
+	}
+	return filepath.Join(c.Dir, ctx), true
+}
 
 // Files is a folder's tracks, by id.
 func (c *Cache) Files(ctx string) map[string]string {
 	out := map[string]string{}
-	ents, _ := os.ReadDir(c.Folder(ctx))
+	dir, ok := c.Folder(ctx)
+	if !ok {
+		return out
+	}
+	ents, _ := os.ReadDir(dir)
 	for _, e := range ents {
 		if id := TrackID(e.Name()); id != "" && e.Type().IsRegular() {
-			out[id] = filepath.Join(c.Folder(ctx), e.Name())
+			out[id] = filepath.Join(dir, e.Name())
 		}
 	}
 	return out
@@ -130,11 +157,20 @@ func (c *Cache) Anywhere(id string) (string, bool) {
 
 // Label names a folder for the Q2's Downloaded list.
 func (c *Cache) Label(ctx, name string) {
-	os.MkdirAll(c.Folder(ctx), 0o755)
-	p := filepath.Join(c.Folder(ctx), ".name")
+	dir, ok := c.Folder(ctx)
+	if !ok {
+		return
+	}
+	os.MkdirAll(dir, 0o755)
+	p := filepath.Join(dir, ".name")
 	if b, err := os.ReadFile(p); err != nil || string(b) != name {
 		os.WriteFile(p, []byte(name), 0o644)
 	}
+	c.mu.Lock()
+	if x := c.dirs[ctx]; x != nil {
+		x.Label = name
+	}
+	c.mu.Unlock()
 }
 
 // Renumber renames a folder's files whose order prefix has changed (a playlist reordered): want
@@ -142,12 +178,13 @@ func (c *Cache) Label(ctx, name string) {
 func (c *Cache) Renumber(ctx string, want map[string]string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	dir, _ := c.Folder(ctx)
 	n := 0
 	for id, p := range c.Files(ctx) {
 		w, ok := want[id]
 		w = Stem(w) + filepath.Ext(p)
 		if ok && filepath.Base(p) != w {
-			if os.Rename(p, filepath.Join(c.Folder(ctx), w)) == nil {
+			if os.Rename(p, filepath.Join(dir, w)) == nil {
 				n++
 			}
 		}
@@ -163,34 +200,75 @@ type Context struct {
 	Newest      time.Time
 }
 
-// Contexts is every folder with downloads, newest first.
-func (c *Cache) Contexts() []Context {
-	var out []Context
-	dirs, _ := os.ReadDir(c.Dir)
-	for _, d := range dirs {
-		if !d.IsDir() {
+// count reads one folder's downloads into c.dirs; under c.mu, once c.dirs is read.
+func (c *Cache) count(ctx string) {
+	if c.dirs == nil {
+		return
+	}
+	delete(c.dirs, ctx)
+	dir, ok := c.Folder(ctx)
+	if !ok {
+		return
+	}
+	x := Context{Name: ctx, Label: ctx}
+	if b, err := os.ReadFile(filepath.Join(dir, ".name")); err == nil {
+		x.Label = string(b)
+	}
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		if TrackID(e.Name()) == "" {
 			continue
 		}
-		x := Context{Name: d.Name(), Label: d.Name()}
-		if b, err := os.ReadFile(filepath.Join(c.Dir, d.Name(), ".name")); err == nil {
-			x.Label = string(b)
-		}
-		ents, _ := os.ReadDir(filepath.Join(c.Dir, d.Name()))
-		for _, e := range ents {
-			if TrackID(e.Name()) == "" {
-				continue
-			}
-			if fi, err := e.Info(); err == nil {
-				x.Files++
-				x.Bytes += fi.Size()
-				if fi.ModTime().After(x.Newest) {
-					x.Newest = fi.ModTime()
-				}
+		if fi, err := e.Info(); err == nil {
+			x.Files++
+			x.Bytes += fi.Size()
+			if fi.ModTime().After(x.Newest) {
+				x.Newest = fi.ModTime()
 			}
 		}
-		if x.Files > 0 {
-			out = append(out, x)
+	}
+	if x.Files > 0 {
+		c.dirs[ctx] = &x
+	}
+}
+
+// read fills c.dirs from the card, the first time it's needed; under c.mu.
+func (c *Cache) read() {
+	if c.dirs != nil {
+		return
+	}
+	c.dirs = map[string]*Context{}
+	dirs, _ := os.ReadDir(c.Dir)
+	for _, d := range dirs {
+		if d.IsDir() {
+			c.count(d.Name())
 		}
+	}
+}
+
+// Added counts a track just put in a folder. Every download goes through it, so the pages' totals
+// need no walk of the card.
+func (c *Cache) Added(ctx string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.count(ctx)
+}
+
+// Forget drops the totals, to read them from the card again (the card was away).
+func (c *Cache) Forget() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dirs = nil
+}
+
+// Contexts is every folder with downloads, newest first.
+func (c *Cache) Contexts() []Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.read()
+	out := make([]Context, 0, len(c.dirs))
+	for _, x := range c.dirs {
+		out = append(out, *x)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Newest.After(out[j].Newest) })
 	return out
@@ -198,26 +276,20 @@ func (c *Cache) Contexts() []Context {
 
 // Usage is the downloads' bytes and count.
 func (c *Cache) Usage() (int64, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.read()
 	var b int64
 	n := 0
-	for _, x := range c.Contexts() {
+	for _, x := range c.dirs {
 		b += x.Bytes
 		n += x.Files
 	}
 	return b, n
 }
 
-// Trim removes the oldest downloads until the rest fit in limit bytes, never keep; how many.
-func (c *Cache) Trim(limit int64, keep string) int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	type file struct {
-		path string
-		size int64
-		at   time.Time
-	}
-	var all []file
-	var total int64
+// Sweep deletes what a stopped copy left: Copy's .tmp files. Before any download runs.
+func (c *Cache) Sweep() {
 	dirs, _ := os.ReadDir(c.Dir)
 	for _, d := range dirs {
 		if !d.IsDir() {
@@ -225,31 +297,11 @@ func (c *Cache) Trim(limit int64, keep string) int {
 		}
 		ents, _ := os.ReadDir(filepath.Join(c.Dir, d.Name()))
 		for _, e := range ents {
-			if TrackID(e.Name()) == "" {
-				continue
-			}
-			if fi, err := e.Info(); err == nil {
-				all = append(all, file{filepath.Join(c.Dir, d.Name(), e.Name()), fi.Size(), fi.ModTime()})
-				total += fi.Size()
+			if strings.HasSuffix(e.Name(), ".tmp") {
+				os.Remove(filepath.Join(c.Dir, d.Name(), e.Name()))
 			}
 		}
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].at.Before(all[j].at) })
-	n := 0
-	for _, f := range all {
-		if total <= limit {
-			break
-		}
-		if f.path == keep {
-			continue
-		}
-		if os.Remove(f.path) == nil {
-			total -= f.size
-			n++
-			c.tidy(filepath.Dir(f.path))
-		}
-	}
-	return n
 }
 
 // tidy removes a folder left with no tracks, and its .name.
@@ -272,7 +324,8 @@ func (c *Cache) Remove(ctx, id string) error {
 		return os.ErrNotExist
 	}
 	err := os.Remove(p)
-	c.tidy(c.Folder(ctx))
+	c.tidy(filepath.Dir(p))
+	c.count(ctx)
 	return err
 }
 
@@ -280,8 +333,29 @@ func (c *Cache) Remove(ctx, id string) error {
 func (c *Cache) RemoveContext(ctx string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	dir, ok := c.Folder(ctx)
+	if !ok {
+		return 0
+	}
 	n := len(c.Files(ctx))
-	os.RemoveAll(c.Folder(ctx))
+	os.RemoveAll(dir)
+	c.count(ctx)
+	return n
+}
+
+// RemoveAll deletes every download, at sign-out; how many.
+func (c *Cache) RemoveAll() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	dirs, _ := os.ReadDir(c.Dir)
+	for _, d := range dirs {
+		if d.IsDir() && Valid(d.Name()) {
+			n += len(c.Files(d.Name()))
+			os.RemoveAll(filepath.Join(c.Dir, d.Name()))
+		}
+	}
+	c.dirs = map[string]*Context{}
 	return n
 }
 

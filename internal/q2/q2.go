@@ -62,12 +62,20 @@ func (s *State) Remove() {
 // own UBIFS (the sign-in's) can otherwise keep the rename without the data. Each write has its own
 // temporary file, so writes at once don't mix.
 func WriteFile(path string, data []byte) error {
+	return WriteWith(path, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+// WriteWith is WriteFile for what write puts out a piece at a time, so it needn't be one buffer.
+func WriteWith(path string, write func(io.Writer) error) error {
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
-	_, err = f.Write(data)
+	err = write(f)
 	if err == nil {
 		err = f.Sync()
 	}

@@ -4,8 +4,8 @@
 // A download is written to partial/<id>.part: the new start Build makes, then the source's audio
 // frames as they come. partial/<id>.json keeps where the two starts end (Src in Qobuz's file, Out in
 // ours), so a break resumes with a Range at Src + (the .part's length - Out). Each attempt asks
-// Qobuz for a fresh address, as they expire. A finished file is renamed into its folder and the
-// cache trimmed to its limit.
+// Qobuz for a fresh address, as they expire. A finished file is renamed into its folder. Once the
+// cache reaches its limit (Download Space), downloads wait; nothing is deleted to make room.
 package dl
 
 import (
@@ -16,7 +16,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -37,6 +39,7 @@ const (
 	reserve  = 64 << 20         // the card keeps this much free
 	tries    = 4                // a download that fails this often (but for the network) is failed
 	idleWait = 30 * time.Second
+	netWait  = 5 * time.Minute // the longest the queue waits for the network to come back
 )
 
 // RetryAfter is the wait before a failed download's second try, doubling each time.
@@ -89,25 +92,41 @@ type Options struct {
 }
 
 type Downloader struct {
-	o       Options
-	mu      sync.Mutex
-	jobs    []*Job
-	cancel  context.CancelFunc
-	wake    chan struct{}
-	stop    chan struct{}
-	stopped chan struct{}
-	started bool
+	o        Options
+	mu       sync.Mutex
+	jobs     []*Job
+	cancel   context.CancelFunc
+	wake     chan struct{}
+	stop     chan struct{}
+	stopped  chan struct{}
+	started  bool
+	netFails int       // network failures in a row: the queue waits longer after each
+	netUntil time.Time // nothing starts before this
 }
 
 func New(o Options) *Downloader {
 	os.MkdirAll(filepath.Join(o.Dir, "partial"), 0o755)
 	d := &Downloader{o: o, wake: make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{})}
+	var jobs []*Job
 	if b, err := os.ReadFile(d.queuePath()); err == nil {
-		json.Unmarshal(b, &d.jobs)
+		json.Unmarshal(b, &jobs)
 	}
-	for _, j := range d.jobs {
+	queued := map[string]bool{}
+	for _, j := range jobs {
+		if !cache.Valid(j.Ctx) || j.Track.ID == "" {
+			continue
+		}
 		if j.Fail {
 			j.State = Failed
+		}
+		d.jobs = append(d.jobs, j)
+		queued[j.Track.ID.String()] = true
+	}
+	// A .part no queued job will resume (cancelled, or finished, before a stop) is deleted.
+	parts, _ := os.ReadDir(filepath.Join(o.Dir, "partial"))
+	for _, e := range parts {
+		if id, _, _ := strings.Cut(e.Name(), "."); !queued[id] {
+			os.Remove(filepath.Join(o.Dir, "partial", e.Name()))
 		}
 	}
 	return d
@@ -162,6 +181,9 @@ func (d *Downloader) Queue(jobs ...Job) int {
 	defer d.mu.Unlock()
 	n := 0
 	for _, j := range jobs {
+		if !cache.Valid(j.Ctx) || !qobuz.ValidID(j.Track.ID.String()) {
+			continue
+		}
 		if _, have := on[j.Ctx][j.Track.ID.String()]; have {
 			continue
 		}
@@ -292,7 +314,18 @@ func (d *Downloader) Busy() bool {
 	return false
 }
 
+// Full is whether Download Space is used up: downloads wait for a removal or more space (Wake).
+func (d *Downloader) Full() bool {
+	lim := d.o.Limit()
+	used, _ := d.o.Cache.Usage()
+	return lim > 0 && used >= lim
+}
+
+// Pending is whether a download is waiting that can start: not failed, and not held by Full.
 func (d *Downloader) Pending() bool {
+	if d.Full() {
+		return false
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, j := range d.jobs {
@@ -342,6 +375,9 @@ func (d *Downloader) next() (*Job, context.Context, time.Duration) {
 	default:
 	}
 	now, wait := time.Now(), idleWait
+	if now.Before(d.netUntil) {
+		return nil, nil, d.netUntil.Sub(now)
+	}
 	for _, j := range d.jobs {
 		if j.State != Waiting {
 			continue
@@ -369,7 +405,7 @@ func (d *Downloader) run() {
 		var j *Job
 		var ctx context.Context
 		wait := idleWait
-		if d.o.Ready() {
+		if d.o.Ready() && !d.Full() {
 			j, ctx, wait = d.next()
 		}
 		if j == nil {
@@ -402,6 +438,20 @@ func (d *Downloader) run() {
 type permanent struct{ error }
 type signedOut struct{ error }
 
+// network is a failure of the connection, not of the track: Qobuz unreachable, a stall, a cut-off.
+type network struct{ error }
+
+// netOr is err as network when it is the connection's.
+func netOr(err error) error {
+	var ne net.Error
+	var ue *url.Error
+	if errors.As(err, &ne) || errors.As(err, &ue) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) {
+		return network{err}
+	}
+	return err
+}
+
 func (d *Downloader) finish(j *Job, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -414,6 +464,7 @@ func (d *Downloader) finish(j *Job, err error) {
 	default:
 	}
 	var so signedOut
+	var nw network
 	switch {
 	case j.discard:
 		if i >= 0 {
@@ -424,6 +475,7 @@ func (d *Downloader) finish(j *Job, err error) {
 		if i >= 0 {
 			d.jobs = append(d.jobs[:i], d.jobs[i+1:]...)
 		}
+		d.netFails = 0
 		log.Printf("downloaded %s into %s", j.Track.ID, j.Ctx)
 	case stopping:
 		j.State = Waiting
@@ -434,6 +486,14 @@ func (d *Downloader) finish(j *Job, err error) {
 		}
 	case errors.Is(err, q2.ErrNoCard):
 		j.State, j.Err, j.notBefore = Waiting, "", time.Now().Add(idleWait)
+		d.o.Cache.Forget() // the card was away: read its downloads again
+	case errors.As(err, &nw):
+		// The network failed, not the track: no try is counted, and the whole queue waits, twice as
+		// long after each failure in a row, up to netWait, so a router restart fails nothing.
+		d.netFails++
+		j.State, j.Err = Waiting, err.Error()
+		d.netUntil = time.Now().Add(min(RetryAfter<<min(d.netFails-1, 10), netWait))
+		log.Printf("download %s: %v (network, %d in a row)", j.Track.ID, err, d.netFails)
 	default:
 		var p permanent
 		if j.tries++; errors.As(err, &p) || j.tries >= tries {
@@ -488,7 +548,11 @@ func (d *Downloader) Pause() {
 // download fetches one track into its folder.
 func (d *Downloader) download(ctx context.Context, j *Job, progress func(done, size int64)) error {
 	id := j.Track.ID.String()
-	final := filepath.Join(d.o.Cache.Folder(j.Ctx), j.Name)
+	dir, ok := d.o.Cache.Folder(j.Ctx)
+	if !ok || !qobuz.ValidID(id) || cache.TrackID(j.Name) != id || filepath.Base(j.Name) != j.Name {
+		return permanent{errors.New("not a track the Q2 keeps")}
+	}
+	final := filepath.Join(dir, j.Name)
 	if _, have := d.o.Cache.Files(j.Ctx)[id]; have {
 		return nil
 	}
@@ -507,9 +571,7 @@ func (d *Downloader) download(ctx context.Context, j *Job, progress func(done, s
 		return errPaused
 	}
 	if err == nil {
-		if lim := d.o.Limit(); lim > 0 {
-			d.o.Cache.Trim(lim, final)
-		}
+		d.o.Cache.Added(j.Ctx)
 	}
 	return err
 }
@@ -539,7 +601,7 @@ func (d *Downloader) fetch(ctx context.Context, t qobuz.Track, quality int, part
 	case errors.As(err, &qe):
 		return err // busy or failing: tried again
 	case err != nil:
-		return err // the network, or the web player unread: tried again
+		return netOr(err) // the network (no try counted), or the web player unread: tried again
 	case f.Sample:
 		return permanent{errors.New("your Qobuz plan doesn't stream this track")}
 	}
@@ -570,7 +632,7 @@ func (d *Downloader) fetch(ctx context.Context, t qobuz.Track, quality int, part
 	}
 	resp, err := d.o.Fetch.Do(req)
 	if err != nil {
-		return errors.New("can't reach Qobuz's servers: check the Wi-Fi")
+		return network{errors.New("can't reach Qobuz's servers: check the Wi-Fi")}
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
@@ -612,7 +674,7 @@ func (d *Downloader) fetch(ctx context.Context, t qobuz.Track, quality int, part
 			n, err := qobuz.SkipID3(body)
 			if err != nil {
 				if stalled.Load() || ctx.Err() != nil {
-					return errors.New("the download stalled")
+					return network{errors.New("the download stalled")}
 				}
 				return fmt.Errorf("Qobuz's file isn't MP3: %v", err)
 			}
@@ -621,7 +683,7 @@ func (d *Downloader) fetch(ctx context.Context, t qobuz.Track, quality int, part
 			head, err := qobuz.ReadHead(body)
 			if err != nil {
 				if stalled.Load() || ctx.Err() != nil {
-					return errors.New("the download stalled")
+					return network{errors.New("the download stalled")}
 				}
 				return fmt.Errorf("Qobuz's file isn't FLAC: %v", err)
 			}
@@ -685,19 +747,19 @@ func (d *Downloader) fetch(ctx context.Context, t qobuz.Track, quality int, part
 				return err
 			}
 			if stalled.Load() {
-				return errors.New("the download stalled")
+				return network{errors.New("the download stalled")}
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return errors.New("the download was cut off")
+			return network{errors.New("the download was cut off")}
 		}
 	}
 	if err := flush(); err != nil {
 		return err
 	}
 	if size >= 0 && off != size {
-		return errors.New("the download was cut off")
+		return network{errors.New("the download was cut off")}
 	}
 	if err := os.MkdirAll(filepath.Dir(*final), 0o755); err != nil {
 		return fmt.Errorf("can't make the folder: %v", err)

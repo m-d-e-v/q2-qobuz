@@ -13,7 +13,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
+
+	"q2-qobuz/internal/tlsroots"
 )
 
 // API is the web player's API; tests point it elsewhere.
@@ -71,15 +72,11 @@ func (c *Client) get(ctx context.Context, endpoint string, params url.Values, ou
 		return fmt.Errorf("can't reach Qobuz: %w", bare(err))
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil {
-		return err
-	}
 	if resp.StatusCode != http.StatusOK {
 		var e struct {
 			Message string `json:"message"`
 		}
-		json.Unmarshal(body, &e)
+		json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&e)
 		if e.Message == "" {
 			e.Message = http.StatusText(resp.StatusCode)
 		}
@@ -88,7 +85,8 @@ func (c *Client) get(ctx context.Context, endpoint string, params url.Values, ou
 	if out == nil {
 		return nil
 	}
-	if err := json.Unmarshal(body, out); err != nil {
+	// Decoded as it arrives: a 500-song page isn't held as text beside what it decodes to.
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(out); err != nil {
 		return fmt.Errorf("Qobuz's %s answer: %w", endpoint, err)
 	}
 	return nil
@@ -166,7 +164,7 @@ var ErrNoFile = &Error{Status: http.StatusNotFound, Message: "no file for this t
 
 // FileURL asks for a track's file in format (or the best below it).
 func (c *Client) FileURL(ctx context.Context, trackID string, format int, secret string) (*File, error) {
-	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	ts := strconv.FormatInt(tlsroots.Now().Unix(), 10) // the corrected clock, as TLS checks at
 	args := map[string]string{"format_id": strconv.Itoa(format), "intent": "stream", "track_id": trackID}
 	params := url.Values{"request_ts": {ts}, "request_sig": {Sign("track", "getFileUrl", args, ts, secret)}}
 	for k, v := range args {
@@ -213,12 +211,43 @@ type Page[T any] struct {
 	Items  []T `json:"items"`
 }
 
-// ID is an id as Qobuz sends it, a number or a string, kept as its exact text.
+// ID is an id as Qobuz sends it, a number or a string, kept as its exact text. Ids reach file
+// names and paths, so only letters and digits are taken (ValidID); null or "" is no id (an
+// artist without one, as our own files write it), which no path takes either.
 type ID string
 
 func (id *ID) UnmarshalJSON(b []byte) error {
-	*id = ID(strings.Trim(string(b), `"`))
+	s := string(b)
+	if s == "null" {
+		*id = ""
+		return nil
+	}
+	if strings.HasPrefix(s, `"`) {
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		if s == "" {
+			*id = ""
+			return nil
+		}
+	} else if strings.Trim(s, "0123456789") != "" { // a number is an integer, nothing else unquoted
+		return fmt.Errorf("bad id %.40s", s)
+	}
+	if !ValidID(s) {
+		return fmt.Errorf("bad id %.40q", s)
+	}
+	*id = ID(s)
 	return nil
+}
+
+// ValidID is an id Qobuz uses: one or more ASCII letters and digits, nothing a path could take.
+func ValidID(s string) bool {
+	for _, r := range s {
+		if !('0' <= r && r <= '9' || 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z') {
+			return false
+		}
+	}
+	return s != ""
 }
 
 func (id ID) String() string { return string(id) }

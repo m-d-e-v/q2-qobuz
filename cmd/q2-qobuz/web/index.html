@@ -56,7 +56,7 @@ select, input { font:inherit; padding:8px 10px; border-radius:10px; border:1px s
       <div class="row"><div class="grow"><div class="title">Download quality</div><div class="sub">From the next download</div></div>
         <select id="quality"><option value="5">MP3 (320 kbps)</option><option value="6">CD (16-bit 44.1 kHz)</option><option value="7">Up to 24-bit 96 kHz</option><option value="27">Up to 24-bit 192 kHz</option></select></div>
       <div class="row"><div class="grow"><div class="title">Space</div><div class="sub" id="used"></div></div>
-        <select id="limit"><option value="1024">1 GB</option><option value="2048">2 GB</option><option value="4096">4 GB</option><option value="8192">8 GB</option><option value="16384">16 GB</option><option value="32768">32 GB</option></select></div>
+        <select id="limit"><option value="1024">1 GB</option><option value="2048">2 GB</option><option value="4096">4 GB</option><option value="8192">8 GB</option><option value="16384">16 GB</option><option value="32768">32 GB</option><option value="65536">64 GB</option></select></div>
     </div>
     <h2>Downloading</h2>
     <div class="card" id="jobs"></div>
@@ -89,7 +89,7 @@ function render(s) {
   if (document.activeElement !== $("quality")) $("quality").value = String(s.quality);
   if (document.activeElement !== $("streamQuality")) $("streamQuality").value = String(s.streamQuality);
   if (document.activeElement !== $("limit")) $("limit").value = String(s.limitMB);
-  $("used").textContent = s.files + " tracks, " + (size(s.used) || "nothing") + " used";
+  $("used").textContent = s.files + " tracks, " + (size(s.used) || "nothing") + " used" + (s.full ? ". Full: new downloads wait" : "");
   const jobs = $("jobs");
   jobs.replaceChildren();
   if (!s.jobs.length) jobs.append(el("div", "row muted", "Nothing downloading"));
@@ -110,7 +110,7 @@ let busy = false;
 async function refresh() { if (busy) return; busy = true; try { render(await api("state")); } catch (e) {} finally { busy = false; } }
 $("loginForm").onsubmit = async e => { e.preventDefault(); try { await api("login", {PIN: $("pin").value}); refresh(); } catch (err) { toast(err.message); } };
 $("signin").onclick = async () => { $("signin").disabled = true; try { location.href = (await api("signin", {})).url; } catch (e) { toast(e.message); $("signin").disabled = false; } };
-$("signout").onclick = async () => { if (!confirm("Sign out of Qobuz on the Q2? Downloads stay on it.")) return; try { await api("signout", {}); refresh(); } catch (e) { toast(e.message); } };
+$("signout").onclick = async () => { if (!confirm("Sign out of Qobuz on the Q2? This removes its downloads, and the page then asks for the new PIN on the Q2's screen.")) return; try { await api("signout", {}); refresh(); } catch (e) { toast(e.message); } };
 $("quality").onchange = e => api("settings", {quality: +e.target.value}).then(() => toast("Saved"), err => toast(err.message));
 $("streamQuality").onchange = e => api("settings", {stream_quality: +e.target.value}).then(() => toast("Saved"), err => toast(err.message));
 $("limit").onchange = e => api("settings", {limit_mb: +e.target.value}).then(() => toast("Saved"), err => toast(err.message));

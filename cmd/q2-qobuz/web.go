@@ -9,6 +9,7 @@ import (
 	"html"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -49,7 +50,33 @@ func newWeb(a *app) http.Handler {
 	mux.HandleFunc("/signin/", w.signedIn)
 	mux.HandleFunc("/api/login", w.login)
 	mux.HandleFunc("/api/", w.api)
-	return mux
+	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if !local(r.Host) {
+			http.Error(rw, "Open the address the Q2 shows", http.StatusMisdirectedRequest)
+			return
+		}
+		mux.ServeHTTP(rw, r)
+	})
+}
+
+// local is whether host, a request's Host, names this Q2 by one of its own addresses. The page is
+// only ever opened by address (the QR code's), so a name, as a DNS-rebinding page would send, is
+// refused.
+func local(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	addrs, _ := net.InterfaceAddrs()
+	for _, ad := range addrs {
+		if n, ok := ad.(*net.IPNet); ok && n.IP.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *web) authed(r *http.Request) bool {
@@ -215,7 +242,7 @@ func (w *web) api(rw http.ResponseWriter, r *http.Request) {
 		}
 		reply(rw, http.StatusOK, map[string]any{"version": version, "signedIn": s.Token != "", "name": s.Name, "plan": s.Plan,
 			"hires": s.HiRes, "since": s.SignedIn, "quality": set.Quality, "streamQuality": set.StreamQuality,
-			"limitMB": set.LimitMB, "used": used, "files": files,
+			"limitMB": set.LimitMB, "used": used, "files": files, "full": a.dl.Full(),
 			"jobs": jobs, "online": q2.LocalIP() != ""})
 	case route == "signin" && post:
 		creds, err := a.appCreds(r.Context())
@@ -235,9 +262,7 @@ func (w *web) api(rw http.ResponseWriter, r *http.Request) {
 		back := fmt.Sprintf("http://%s/signin/%s", r.Host, nonce)
 		reply(rw, http.StatusOK, map[string]string{"url": qobuz.SignInURL(creds.AppID, back)})
 	case route == "signout" && post:
-		a.dl.CancelContext("")
-		a.saveSession(nil)
-		reply(rw, http.StatusOK, map[string]bool{"ok": true})
+		reply(rw, http.StatusOK, map[string]int{"removed": a.signOut()})
 	case route == "settings" && post:
 		err := a.update(func(s *settings) {
 			if validQuality(body.Quality) {
@@ -246,7 +271,7 @@ func (w *web) api(rw http.ResponseWriter, r *http.Request) {
 			if validQuality(body.StreamQuality) {
 				s.StreamQuality = body.StreamQuality
 			}
-			if body.LimitMB >= 512 && body.LimitMB <= 1<<20 {
+			if slices.Contains(spaces, body.LimitMB) { // the sizes the Q2 offers, no others
 				s.LimitMB = body.LimitMB
 			}
 		})
@@ -254,9 +279,7 @@ func (w *web) api(rw http.ResponseWriter, r *http.Request) {
 			refuse(rw, http.StatusInternalServerError, "Couldn't save the setting")
 			return
 		}
-		if used, _ := a.cache.Usage(); used > int64(a.settings().LimitMB)<<20 {
-			go a.cache.Trim(int64(a.settings().LimitMB)<<20, "")
-		}
+		a.dl.Wake()
 		reply(rw, http.StatusOK, map[string]bool{"ok": true})
 	case route == "cancel" && post:
 		if body.Ctx == "" && body.ID == "" {

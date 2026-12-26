@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -37,7 +38,7 @@ func script(secrets map[string]string) string {
 
 func TestParseBundle(t *testing.T) {
 	want := map[string]string{"London": "aaaabbbbccccddddeeeeffff00001111", "Berlin": "99998888777766665555444433332222"}
-	c, err := ParseBundle(script(want))
+	c, err := ParseBundle([]byte(script(want)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +46,7 @@ func TestParseBundle(t *testing.T) {
 		c.Secrets["London"] != want["London"] || c.Secrets["Berlin"] != want["Berlin"] {
 		t.Fatalf("%+v", c)
 	}
-	if _, err := ParseBundle("nothing here"); err == nil {
+	if _, err := ParseBundle([]byte("nothing here")); err == nil {
 		t.Error("an empty script parsed")
 	}
 }
@@ -251,5 +252,24 @@ func TestNetErrorHidesQuery(t *testing.T) {
 	_, err = FetchCreds(context.Background(), &http.Client{Transport: failing{}}, nil)
 	if !errors.Is(err, ErrCreds) || strings.Contains(err.Error(), "http") {
 		t.Fatal(err)
+	}
+}
+
+// Ids reach file names and paths: only letters and digits are taken, as a number or a string.
+func TestIDs(t *testing.T) {
+	var v struct{ A, B, C, D ID }
+	if err := json.Unmarshal([]byte(`{"A":123,"B":"lt3l7d4rmhtcb","C":null,"D":""}`), &v); err != nil || v.A != "123" || v.B != "lt3l7d4rmhtcb" || v.C != "" || v.D != "" {
+		t.Fatalf("%v %+v", err, v)
+	}
+	// What we write reads back: a track without a composer's id, as queue.json and lists keep it.
+	var tr Track
+	if b, _ := json.Marshal(Track{ID: "7", Album: &Album{ID: "A1"}}); json.Unmarshal(b, &tr) != nil || tr.ID != "7" || tr.Album.ID != "A1" {
+		t.Fatalf("round trip: %+v", tr)
+	}
+	for _, bad := range []string{`"../.."`, `"1/2"`, `"\u002e\u002e"`, `"a b"`, `true`, `1.5`, `"é"`} {
+		var id ID
+		if err := json.Unmarshal([]byte(bad), &id); err == nil {
+			t.Errorf("took %s as %q", bad, id)
+		}
 	}
 }

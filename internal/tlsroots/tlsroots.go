@@ -3,10 +3,13 @@
 //
 // A Q2 whose clock was never set reads a date years in the past, and every certificate would be
 // "not yet valid". Until the clock looks right, certificates are checked at the time a plain-HTTP
-// Date header gives instead (DateURL), asked at most once a minute.
+// Date header gives instead (DateURL), asked at most once a minute. That header isn't
+// authenticated, so it can only move the time forward from the bundle's own date (Floor): a forged
+// one can't bring back a certificate that had expired before the bundle was made.
 package tlsroots
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -29,17 +32,33 @@ var roots = sync.OnceValue(func() *x509.CertPool {
 	return p
 })
 
+var clockNow = time.Now // the system clock; tests put a clock never set in its place
+
 var clock struct {
 	sync.Mutex
 	offset time.Duration
 	asked  time.Time
 }
 
-// Now is the time certificates are checked at: the system clock once it looks set, else the clock
-// corrected by the last Date header heard.
+// Floor is the bundle's date, from its "Certificate data from Mozilla as of:" line: no certificate
+// is checked at a time before it.
+var Floor = sync.OnceValue(func() time.Time {
+	const mark = "## Certificate data from Mozilla as of: "
+	if i := bytes.Index(bundle, []byte(mark)); i >= 0 {
+		line, _, _ := bytes.Cut(bundle[i+len(mark):], []byte("\n"))
+		if t, err := time.Parse("Mon Jan 2 15:04:05 2006 MST", string(bytes.TrimSpace(line))); err == nil {
+			return t
+		}
+	}
+	return time.Date(2026, time.October, 20, 0, 0, 0, 0, time.UTC) // the bundle shipped with v0.9
+})
+
+// Now is the time certificates are checked at: the system clock once it reads after Floor, else
+// the clock corrected by the last Date header heard, never before Floor. Qobuz's request_ts uses it
+// too.
 func Now() time.Time {
-	now := time.Now()
-	if now.Year() >= 2025 {
+	now := clockNow()
+	if now.After(Floor()) {
 		return now
 	}
 	clock.Lock()
@@ -51,11 +70,14 @@ func Now() time.Time {
 		if resp, err := c.Head(DateURL); err == nil {
 			resp.Body.Close()
 			if d, err := http.ParseTime(resp.Header.Get("Date")); err == nil {
-				clock.offset = time.Until(d)
+				clock.offset = d.Sub(clockNow())
 			}
 		}
 	}
-	return time.Now().Add(clock.offset)
+	if t := clockNow().Add(clock.offset); t.After(Floor()) {
+		return t
+	}
+	return Floor()
 }
 
 // Config verifies servers against the bundle, at Now.

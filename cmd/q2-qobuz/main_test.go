@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"q2-qobuz/internal/q2"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,8 +45,9 @@ type fakeQobuz struct {
 	logins   atomic.Int32 // the web player's page read
 	noFile   sync.Map     // track ids answered without a file, as for a rights holder's restriction
 	noFiles  atomic.Int32
-	albums   int      // liked albums
-	playlist []string // track ids, in order
+	gets     atomic.Int32 // track/get requests
+	albums   int          // liked albums
+	playlist []string     // track ids, in order
 }
 
 func flacFile(id string) []byte {
@@ -164,6 +166,7 @@ func newFake(t *testing.T) *fakeQobuz {
 				"artist": map[string]any{"name": "The Band"}, "image": map[string]any{"large": coverURL},
 				"genre": map[string]any{"name": "Pop"}, "release_date_original": "2016-07-01", "tracks": page(tracks)})
 		case "track/get":
+			f.gets.Add(1)
 			out(track(q.Get("track_id"), "Second", 2, "A1"))
 		case "artist/get":
 			out(map[string]any{"id": 1, "name": "The Band", "albums": page([]any{
@@ -566,12 +569,12 @@ func TestDownloadedMore(t *testing.T) {
 func TestSettingsPersist(t *testing.T) {
 	newFake(t)
 	a, _, _ := startApp(t)
-	spot(t, a, "set", "space:4096")
-	if a.settings().LimitMB != 4096 {
+	spot(t, a, "set", "space:65536")
+	if a.settings().LimitMB != 65536 {
 		t.Fatal(a.settings().LimitMB)
 	}
 	s := loadSettings(a.opts.dir)
-	if s.LimitMB != 4096 || s.Quality != qobuz.HiRes96 || len(s.PIN) != 6 {
+	if s.LimitMB != 65536 || s.Quality != qobuz.HiRes96 || len(s.PIN) != 6 {
 		t.Fatalf("%+v", s)
 	}
 }
@@ -946,5 +949,205 @@ func TestGotoNeedsFirmware(t *testing.T) {
 				t.Fatalf("caps %q: %s offered", caps, title)
 			}
 		}
+	}
+}
+
+// The Q2 is held awake only while something moves: a paused stream session, its next tracks on the
+// card already, lets it sleep; a track being fetched doesn't.
+func TestHoldOnlyWhileMoving(t *testing.T) {
+	newFake(t)
+	a, _, _ := startApp(t)
+	hold := func() string {
+		a.writeState()
+		b, _ := os.ReadFile(a.opts.statusFile)
+		for _, l := range strings.Split(string(b), "\n") {
+			if v, ok := strings.CutPrefix(l, "hold="); ok {
+				return v
+			}
+		}
+		return ""
+	}
+	if h := hold(); h != "0" {
+		t.Fatalf("idle: hold=%s", h)
+	}
+	done := make(chan struct{})
+	close(done) // as a session whose fetching has stopped: shutdown's stopStream returns at once
+	s := &stream{list: make([]entry, 200), left: make([]bool, 200), playing: 2, seen: time.Now(), cancel: func() {}, done: done}
+	a.mu.Lock()
+	a.stream = s
+	a.mu.Unlock()
+	if !a.streaming() {
+		t.Fatal("the session should still be live")
+	}
+	if h := hold(); h != "0" {
+		t.Fatalf("a paused session: hold=%s", h)
+	}
+	s.mu.Lock()
+	s.fetching = true
+	s.mu.Unlock()
+	if h := hold(); h != "1" {
+		t.Fatalf("fetching a track: hold=%s", h)
+	}
+}
+
+// Signing out removes the downloads, the saved lists and the session, and gives the phone page a
+// new key and PIN, so the old cookie stops working.
+func TestSignOutRemoves(t *testing.T) {
+	newFake(t)
+	a, card, private := startApp(t)
+	signIn(t, a)
+	until(t, "the lists", func() answer { return spot(t, a, "menu") }, func(r answer) bool { return r.message != "refresh" })
+	until(t, "the album", func() answer { return spot(t, a, "album", "A1") }, func(r answer) bool { return r.message != "refresh" })
+	spot(t, a, "getall", "album-A1")
+	waitFor(t, "the downloads", func() bool { return len(a.cache.Files("album-A1")) == 3 })
+	lists := filepath.Join(card, ".qobuz", "lists")
+	waitFor(t, "the lists on the card", func() bool { _, err := os.Stat(filepath.Join(lists, "tracks.json")); return err == nil })
+	key, pin := a.settings().Key, a.settings().PIN
+	if r := spot(t, a, "signout"); r.message != "Press again: signing out removes your downloads" {
+		t.Fatalf("%+v", r)
+	}
+	if r := spot(t, a, "signout"); r.message != "Signed out. 3 downloaded tracks removed" {
+		t.Fatalf("%+v", r)
+	}
+	if used, n := a.cache.Usage(); used != 0 || n != 0 {
+		t.Fatalf("%d downloads left", n)
+	}
+	if left, _ := os.ReadDir(filepath.Join(card, ".qobuz", "cache")); len(left) != 0 {
+		t.Fatalf("left on the card: %v", left)
+	}
+	if _, err := os.Stat(lists); !os.IsNotExist(err) {
+		t.Fatal("the lists stayed")
+	}
+	if _, err := os.Stat(filepath.Join(private, "session.json")); !os.IsNotExist(err) {
+		t.Fatal("the session stayed")
+	}
+	if s := a.settings(); s.Key == key || s.PIN == pin || len(s.Key) != 12 || len(s.PIN) != 6 {
+		t.Fatalf("key and PIN not changed: %+v", s)
+	}
+	w := &web{a: a}
+	r := httptest.NewRequest("GET", "/api/state", nil)
+	r.AddCookie(&http.Cookie{Name: cookieName, Value: key})
+	rec := httptest.NewRecorder()
+	w.api(rec, r)
+	if rec.Code != 401 {
+		t.Fatalf("the old cookie still opens the page: %d", rec.Code)
+	}
+}
+
+// The phone page answers only requests that name the Q2 by address, as its QR code does: a name,
+// as a DNS-rebinding page sends, is refused. Space takes only the sizes the Q2 offers.
+func TestPhonePageChecks(t *testing.T) {
+	newFake(t)
+	a, _, _ := startApp(t)
+	h := newWeb(a)
+	for host, want := range map[string]bool{"127.0.0.1:8300": true, "evil.example:8300": false, "localhost:8300": false, "8.8.8.8:8300": false} {
+		rec := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Host = host
+		h.ServeHTTP(rec, r)
+		if (rec.Code != http.StatusMisdirectedRequest) != want {
+			t.Errorf("Host %s: %d", host, rec.Code)
+		}
+	}
+	w := &web{a: a}
+	set := func(mb int) {
+		r := httptest.NewRequest("POST", "/api/settings", strings.NewReader(fmt.Sprintf(`{"limit_mb":%d}`, mb)))
+		r.Header.Set("X-Q2", "1")
+		r.AddCookie(&http.Cookie{Name: cookieName, Value: a.settings().Key})
+		w.api(httptest.NewRecorder(), r)
+	}
+	set(1000)
+	set(1 << 20)
+	if a.settings().LimitMB != 2048 {
+		t.Fatalf("took %d MB, not a size the Q2 offers", a.settings().LimitMB)
+	}
+	set(65536)
+	if a.settings().LimitMB != 65536 {
+		t.Fatalf("refused 64 GB: %d", a.settings().LimitMB)
+	}
+}
+
+// Go to Album on a downloaded album's song opens that album from its folder's name: no track/get.
+func TestGotoDownloadedAlbum(t *testing.T) {
+	f := newFake(t)
+	a, card, _ := startApp(t)
+	signIn(t, a)
+	until(t, "the album", func() answer { return spot(t, a, "album", "A1") }, func(r answer) bool { return r.message != "refresh" })
+	spot(t, a, "getall", "album-A1")
+	waitFor(t, "the downloads", func() bool { return len(a.cache.Files("album-A1")) == 3 })
+	song := a.cache.Files("album-A1")["t2"]
+	if !strings.HasPrefix(song, filepath.Join(card, ".qobuz", "cache", "album-A1")+"/") {
+		t.Fatal(song)
+	}
+	before := f.gets.Load()
+	album := until(t, "the album", func() answer { return spot(t, a, "goto", "album", song) }, func(r answer) bool { return r.message != "refresh" })
+	if got := strings.Join(titles(album), "|"); !strings.HasSuffix(got, "First|Second|Third") {
+		t.Fatalf("%q", got)
+	}
+	if f.gets.Load() != before {
+		t.Fatal("asked Qobuz for the track")
+	}
+}
+
+// Saved lists are written and read an item at a time, as json.Marshal would write them, and liked
+// songs of one album share its record once read.
+func TestListFile(t *testing.T) {
+	al := &qobuz.Album{ID: "A1", Title: "Record"}
+	l := favs{At: time.Unix(1700000000, 0).UTC(), Tracks: []qobuz.Track{{ID: "t1", Album: al}, {ID: "t2", Album: &qobuz.Album{ID: "A1", Title: "Record"}}},
+		Albums: []qobuz.Album{*al}}
+	path := filepath.Join(t.TempDir(), "tracks.json")
+	if err := writeList(path, &l); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	want, _ := json.Marshal(l)
+	var x, y any
+	json.Unmarshal(b, &x)
+	json.Unmarshal(want, &y)
+	if !reflect.DeepEqual(x, y) {
+		t.Fatalf("%s\nwant %s", b, want)
+	}
+	got, ok := readList(path)
+	if !ok || len(got.Tracks) != 2 || got.Tracks[0].Album != got.Tracks[1].Album || got.Tracks[1].Album.Title != "Record" || !got.At.Equal(l.At) || len(got.Albums) != 1 {
+		t.Fatalf("%v %+v", ok, got)
+	}
+	os.WriteFile(path, want, 0o644) // an older version's file
+	if got, ok := readList(path); !ok || len(got.Tracks) != 2 {
+		t.Fatal("an older file")
+	}
+	os.WriteFile(path, []byte(`{"at":"x"`), 0o644)
+	if _, ok := readList(path); ok {
+		t.Fatal("a broken file")
+	}
+}
+
+// Q2 Pod 2.0.6 and later run card apps as uid 1000, which can't write /mnt/data: the sign-in is kept
+// in userdata/ in the app's folder, and one an older release left in the old place is moved there.
+func TestSignInKeptOnTheCard(t *testing.T) {
+	card, old := t.TempDir(), t.TempDir()
+	dir := filepath.Join(card, ".qobuz")
+	writeJSON(filepath.Join(old, "session.json"), &session{Token: "t0", UserID: 7})
+	a, err := start(options{dir: dir, oldPrivate: old, statusFile: filepath.Join(card, "state")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.opts.private != filepath.Join(dir, "userdata") {
+		t.Fatalf("sign-in kept in %s", a.opts.private)
+	}
+	if a.sess == nil || a.sess.Token != "t0" {
+		t.Fatal("the old sign-in wasn't taken")
+	}
+	var s session
+	if !readJSON(filepath.Join(dir, "userdata", "session.json"), &s) || s.Token != "t0" {
+		t.Fatal("the old sign-in wasn't moved to userdata/")
+	}
+	if _, err := os.Stat(filepath.Join(old, "session.json")); err == nil {
+		t.Fatal("the old sign-in was left behind")
+	}
+	if err := a.saveSession(&session{Token: "t1"}); err != nil {
+		t.Fatal(err)
+	}
+	if !readJSON(filepath.Join(dir, "userdata", "session.json"), &s) || s.Token != "t1" {
+		t.Fatal("a new sign-in isn't saved in userdata/")
 	}
 }

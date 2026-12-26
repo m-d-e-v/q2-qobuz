@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: '1.27.3' # an exact supported release, as go.mod's toolchain: reproducible builds with security fixes
       - name: Test
         run: |
           go vet ./...

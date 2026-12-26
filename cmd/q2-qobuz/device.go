@@ -463,14 +463,14 @@ func (a *app) device(req q2spot.Request) q2spot.Reply {
 			return ok("Press again to remove them from the Q2")
 		}
 		a.dl.CancelContext(arg)
-		return ok("Removed " + plural(a.cache.RemoveContext(arg), "track"))
+		n := a.cache.RemoveContext(arg)
+		a.dl.Wake() // room for downloads Download Space held
+		return ok("Removed " + plural(n, "track"))
 	case "signout":
 		if !a.confirm("signout") {
-			return ok("Press again to sign out")
+			return ok("Press again: signing out removes your downloads")
 		}
-		a.dl.CancelContext("")
-		a.saveSession(nil)
-		return ok("Signed out. Downloads stay on the Q2")
+		return ok("Signed out. " + plural(a.signOut(), "downloaded track") + " removed")
 	}
 	if strings.HasPrefix(req.Op, "rm:") { // Play/Pause held on a downloaded track
 		what := strings.TrimPrefix(req.Op, "rm:")
@@ -484,6 +484,7 @@ func (a *app) device(req q2spot.Request) q2spot.Reply {
 		if err := a.cache.Remove(what[:i], what[i+1:]); err != nil {
 			return q2spot.Fail(q2spot.Error, "It isn't on the Q2")
 		}
+		a.dl.Wake()
 		return ok("Removed from the Q2")
 	}
 	if !a.signedIn() {
@@ -589,7 +590,11 @@ func (a *app) menu() q2spot.Reply {
 	}
 	rows = append(rows, list("downloaded", "", "Downloaded", space))
 	if jobs := a.dl.Jobs(); len(jobs) > 0 {
-		rows = append(rows, list("downloads", "", "Downloads", jobsSummary(jobs)))
+		sum := jobsSummary(jobs)
+		if a.dl.Full() {
+			sum = join("Download Space is full", sum)
+		}
+		rows = append(rows, list("downloads", "", "Downloads", sum))
 		busy = true
 	}
 	rows = append(rows, list("settings", "", "Settings", "Quality, download space, account"),
@@ -832,6 +837,15 @@ func (a *app) gotoPage(kind, path string, off int) q2spot.Reply {
 	if id == "" || (kind != "album" && kind != "artist") {
 		return q2spot.Fail(q2spot.Bad, "That song isn't one of Qobuz's")
 	}
+	// A downloaded album's song names its album in its folder: no request, and offline its
+	// Downloaded page.
+	if dir := filepath.Dir(path); kind == "album" && filepath.Dir(dir) == a.cache.Dir &&
+		strings.HasPrefix(filepath.Base(dir), "album-") && cache.Valid(filepath.Base(dir)) {
+		if q2.LocalIP() == "" {
+			return a.folderPage(filepath.Base(dir), off)
+		}
+		return a.folderList(filepath.Base(dir), off)
+	}
 	t, err, done := a.track(id)
 	if !done {
 		return loadingReply("")
@@ -1069,6 +1083,9 @@ func (a *app) downloadsPage() q2spot.Reply {
 		return q2spot.Reply{Rows: []q2spot.Row{info("Nothing downloading", "")}}
 	}
 	var rows []q2spot.Row
+	if a.dl.Full() {
+		rows = append(rows, info("Download Space is full", "Remove downloads, or pick more space in Settings"))
+	}
 	failed := 0
 	for _, j := range jobs {
 		if len(rows) == q2spot.MaxRows-2 {
@@ -1101,7 +1118,7 @@ func (a *app) downloadsPage() q2spot.Reply {
 	return live(rows, "", true)
 }
 
-var spaces = []int{1024, 2048, 4096, 8192, 16384, 32768} // Download Space's choices, in MB
+var spaces = []int{1024, 2048, 4096, 8192, 16384, 32768, 65536} // Download Space's choices, in MB
 
 func (a *app) settingsPage() q2spot.Reply {
 	s := a.settings()
@@ -1130,7 +1147,7 @@ func (a *app) settingsPage() q2spot.Reply {
 			who += " as " + acct.Name
 		}
 		rows = append(rows, info(who, join(plan, "since "+acct.SignedIn.Format("2 Jan 2006"))),
-			act("signout", "", t, "Downloads stay on the Q2"))
+			act("signout", "", t, "Removes your downloads from the Q2"))
 	}
 	return q2spot.Reply{Rows: rows}
 }
@@ -1167,8 +1184,8 @@ func (a *app) pickPage(what string) q2spot.Reply {
 			sub := ""
 			if mb == s.LimitMB {
 				sub = "Selected · " + size(used) + " used"
-			} else if used > int64(mb)<<20 {
-				sub = "The oldest downloads would go"
+			} else if used >= int64(mb)<<20 {
+				sub = "Less than you've downloaded: new downloads wait"
 			}
 			rows = append(rows, act("set", fmt.Sprintf("space:%d", mb), fmt.Sprintf("%d GB", mb/1024), sub))
 		}
@@ -1209,9 +1226,9 @@ func (a *app) choose(what string, v int) q2spot.Reply {
 		if err := a.update(func(s *settings) { s.LimitMB = v }); err != nil {
 			return q2spot.Fail(q2spot.Error, "Couldn't save the setting")
 		}
-		if used, _ := a.cache.Usage(); used > int64(v)<<20 {
-			go a.cache.Trim(int64(v)<<20, "")
-			return q2spot.Reply{Message: fmt.Sprintf("%d GB: the oldest downloads go", v/1024)}
+		a.dl.Wake()
+		if a.dl.Full() {
+			return q2spot.Reply{Message: fmt.Sprintf("%d GB: full, so new downloads wait", v/1024)}
 		}
 		return q2spot.Reply{Message: fmt.Sprintf("Downloads keep to %d GB", v/1024)}
 	case "goto":

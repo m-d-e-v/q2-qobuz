@@ -36,39 +36,38 @@ var (
 	seedCall   = regexp.MustCompile(`[a-z]\.initialSeed\("([\w=]+)",window\.utimezone\.([a-z]+)\)`)
 )
 
-func fetchText(ctx context.Context, c *http.Client, url string, max int64) (string, error) {
+func fetchBytes(ctx context.Context, c *http.Client, url string, max int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Q2 Pod)")
 	resp, err := c.Do(req)
 	if err != nil {
-		return "", bare(err)
+		return nil, bare(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("%s: HTTP %d", url, resp.StatusCode)
+		return nil, fmt.Errorf("%s: HTTP %d", url, resp.StatusCode)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, max))
-	return string(b), err
+	return io.ReadAll(io.LimitReader(resp.Body, max)) // kept as read: the script runs to megabytes
 }
 
 // FetchCreds reads the login page for the script it loads, and the script for the app id and
 // secrets. cached is kept while the page still loads the same script.
 func FetchCreds(ctx context.Context, c *http.Client, cached *Creds) (*Creds, error) {
-	page, err := fetchText(ctx, c, Play+"/login", 1<<20)
+	page, err := fetchBytes(ctx, c, Play+"/login", 1<<20)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrCreds, err)
 	}
-	m := bundleTag.FindStringSubmatch(page)
+	m := bundleTag.FindSubmatch(page)
 	if m == nil {
 		return nil, fmt.Errorf("%w: the login page names no bundle.js", ErrCreds)
 	}
-	if cached != nil && cached.Bundle == m[1] {
+	if cached != nil && cached.Bundle == string(m[1]) {
 		return cached, nil
 	}
-	script, err := fetchText(ctx, c, Play+m[1], 32<<20)
+	script, err := fetchBytes(ctx, c, Play+string(m[1]), 32<<20)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrCreds, err)
 	}
@@ -76,32 +75,32 @@ func FetchCreds(ctx context.Context, c *http.Client, cached *Creds) (*Creds, err
 	if err != nil {
 		return nil, err
 	}
-	creds.Bundle = m[1]
+	creds.Bundle = string(m[1])
 	return creds, nil
 }
 
 // ParseBundle finds the app id and the secrets in the web player's script. Each secret is spread
 // over three strings: a seed passed to initialSeed with its time zone's name, and that zone's info
 // and extras. Joined, less their last 44 characters, they are the secret in URL-safe base64.
-func ParseBundle(script string) (*Creds, error) {
-	id := appIDField.FindStringSubmatch(script)
+func ParseBundle(script []byte) (*Creds, error) {
+	id := appIDField.FindSubmatch(script)
 	if id == nil {
 		return nil, fmt.Errorf("%w: no production appId in the script", ErrCreds)
 	}
-	creds := &Creds{AppID: id[1], Secrets: map[string]string{}}
-	if k := privateKey.FindStringSubmatch(script); k != nil {
-		creds.PrivateKey = k[1]
+	creds := &Creds{AppID: string(id[1]), Secrets: map[string]string{}}
+	if k := privateKey.FindSubmatch(script); k != nil {
+		creds.PrivateKey = string(k[1])
 	}
-	for _, s := range seedCall.FindAllStringSubmatch(script, -1) {
-		seed, zone := s[1], strings.ToUpper(s[2][:1])+s[2][1:]
+	for _, s := range seedCall.FindAllSubmatch(script, -1) {
+		seed, zone := string(s[1]), strings.ToUpper(string(s[2][:1]))+string(s[2][1:])
 		zoneInfo := regexp.MustCompile(`name:"\w+/(` + regexp.QuoteMeta(zone) + `[a-z]?)",info:"([\w=]+)",extras:"([\w=]+)"`)
-		for _, z := range zoneInfo.FindAllStringSubmatch(script, -1) {
-			joined := seed + z[2] + z[3]
+		for _, z := range zoneInfo.FindAllSubmatch(script, -1) {
+			joined := seed + string(z[2]) + string(z[3])
 			if len(joined) <= 44 {
 				continue
 			}
 			if secret, ok := decode(joined[:len(joined)-44]); ok {
-				creds.Secrets[z[1]] = secret
+				creds.Secrets[string(z[1])] = secret
 			}
 		}
 	}

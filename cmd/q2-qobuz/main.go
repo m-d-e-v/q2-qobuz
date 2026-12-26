@@ -35,7 +35,7 @@ import (
 	"q2-qobuz/internal/tlsroots"
 )
 
-const version = "q2-v0.7"
+const version = "q2-v0.9"
 
 const (
 	webHold    = 5 * time.Minute  // the phone's page used this recently keeps the Q2 awake
@@ -54,7 +54,9 @@ type settings struct {
 	GotoLibrary   bool   `json:"goto_library"`   // Go to Album and Artist open the Library's pages, not Qobuz's
 }
 
-// session is the sign-in, kept in the Q2's own storage (-private), not on the card.
+// session is the sign-in, kept in the app's own folder on the card (userdata/, or -private). Q2 Pod
+// 2.0.6 and later run card apps as uid 1000, which can't write the Q2's own storage, where it was
+// kept before (oldPrivate): one found there that this user can read is moved over.
 type session struct {
 	Token    string    `json:"token"`
 	UserID   int64     `json:"user_id"`
@@ -66,11 +68,14 @@ type session struct {
 	Bundle   string    `json:"bundle,omitempty"` // the web player whose secret that is
 }
 
+// oldPrivate is where releases up to 0.8 kept the sign-in.
+const oldPrivate = "/mnt/data/q2-qobuz"
+
 type options struct {
-	dir, private, statusFile, browse, control string
-	playFile, playingFile                     string // stream mode's: the session Q2 Pod plays, and the track it plays
-	port                                      int
-	ready                                     func() bool
+	dir, private, oldPrivate, statusFile, browse, control string
+	playFile, playingFile                                 string // stream mode's: the session Q2 Pod plays, and the track it plays
+	port                                                  int
+	ready                                                 func() bool
 }
 
 type app struct {
@@ -108,7 +113,8 @@ type app struct {
 func main() {
 	var o options
 	flag.StringVar(&o.dir, "dir", "/mnt/mmc/.qobuz", "the app's folder on the card")
-	flag.StringVar(&o.private, "private", "/mnt/data/q2-qobuz", "where the sign-in is kept: the Q2's own storage")
+	flag.StringVar(&o.private, "private", "", "where the sign-in is kept (default: userdata/ in -dir)")
+	o.oldPrivate = oldPrivate
 	flag.StringVar(&o.statusFile, "status-file", "/tmp/q2-qobuz.state", "the status file Q2 Pod reads")
 	flag.StringVar(&o.browse, "browse-socket", "/tmp/q2-qobuz.browse.sock", "Q2SPOT/1 for the Q2's page")
 	flag.StringVar(&o.control, "control-socket", "/tmp/q2-qobuz.sock", "datagrams: q quits")
@@ -232,8 +238,11 @@ func start(o options) (*app, error) {
 	if err := os.MkdirAll(o.dir, 0o755); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(o.private, 0o700); err != nil { // no internal storage: the card it is
-		o.private = o.dir
+	if o.private == "" {
+		o.private = filepath.Join(o.dir, "userdata")
+	}
+	if err := os.MkdirAll(o.private, 0o700); err != nil {
+		return nil, err
 	}
 	if o.ready == nil {
 		o.ready = func() bool {
@@ -250,6 +259,11 @@ func start(o options) (*app, error) {
 	var s session
 	if readJSON(filepath.Join(o.private, "session.json"), &s) && s.Token != "" {
 		a.sess = &s
+	} else if o.oldPrivate != "" && readJSON(filepath.Join(o.oldPrivate, "session.json"), &s) && s.Token != "" {
+		if err := writeJSON(filepath.Join(o.private, "session.json"), &s); err == nil {
+			os.Remove(filepath.Join(o.oldPrivate, "session.json")) // root's, on older Q2 Pod; left if this user can't
+		}
+		a.sess = &s
 	}
 	var c qobuz.Creds
 	if readJSON(filepath.Join(o.dir, "creds.json"), &c) && c.AppID != "" {
@@ -259,7 +273,8 @@ func start(o options) (*app, error) {
 		Ready:   func() bool { return o.ready() && a.signedIn() && !a.fetchingStream() },
 		Quality: func() int { return a.settings().Quality }, Limit: func() int64 { return int64(a.settings().LimitMB) << 20 },
 		OnAuth: a.lostSignIn})
-	a.sweep("") // sessions from before, but the one Q2 Pod still plays
+	a.sweep("")     // sessions from before, but the one Q2 Pod still plays
+	a.cache.Sweep() // copies a stop cut short, before any download runs
 	a.manifest()
 	os.RemoveAll(filepath.Join(o.dir, "covers")) // where v0.3 kept every cover
 	if a.ln, a.port = listen(o.port); a.ln == nil {
@@ -387,6 +402,27 @@ func (a *app) saveSession(s *session) error {
 		return nil
 	}
 	return writeJSON(filepath.Join(a.opts.private, "session.json"), s)
+}
+
+// signOut ends the sign-in and takes away what came with it: the downloads (DRM-free files that
+// would otherwise play on after the plan ends) and old stream sessions, the saved lists, and the
+// phone page's key and PIN, so a link, cookie or PIN from before no longer opens the page. How many
+// downloaded tracks went.
+func (a *app) signOut() int {
+	a.stopStream()
+	a.dl.CancelContext("")
+	a.saveSession(nil)
+	n := a.cache.RemoveAll()
+	a.sweep("") // but the session Q2 Pod still plays
+	a.mu.Lock()
+	a.lists = map[string]*favs{}
+	a.mu.Unlock()
+	os.RemoveAll(filepath.Join(a.opts.dir, "lists"))
+	if err := a.update(func(s *settings) { s.Key, s.PIN = q2.Key(12), q2.PIN(6) }); err != nil {
+		log.Printf("sign-out: new key: %v", err)
+	}
+	a.writeState()
+	return n
 }
 
 // lostSignIn is a 401 from Qobuz: the token is gone, the lists kept; downloads wait for a new one.
@@ -647,8 +683,11 @@ func (a *app) writeState() {
 	if ip == "" {
 		note = "Connect the Q2 to Wi-Fi"
 	}
+	// Held awake only while something is moving: a stream's track or a download coming in, a list
+	// loading, the phone's page in use. A paused stream session keeps its next tracks on the card,
+	// so the Q2 may sleep under it (and its timers run) without losing anything.
 	hold := "0"
-	if web || a.working() || a.loading() {
+	if web || a.fetchingStream() || a.dl.Busy() || a.loading() {
 		hold = "1"
 	}
 	a.state.Write(map[string]string{"addr": a.addr(), "pin": pin, "qr": qrHex, "qrsize": fmt.Sprint(qrSize),

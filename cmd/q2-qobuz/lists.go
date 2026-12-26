@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -48,8 +50,8 @@ func (a *app) listNow(kind string) *favs {
 	if l != nil {
 		return l
 	}
-	var disk favs
-	if !readJSON(a.listPath(kind), &disk) {
+	disk, ok := readList(a.listPath(kind))
+	if !ok {
 		return nil
 	}
 	a.mu.Lock()
@@ -98,6 +100,16 @@ func (a *app) fetchList(kind string) {
 	ctx, cancel := context.WithTimeout(a.ctx, 3*time.Minute)
 	defer cancel()
 	fresh := favs{At: time.Now()}
+	albums := map[qobuz.ID]*qobuz.Album{} // liked songs share their album's record with the list shown meanwhile
+	if old := a.listNow(kind); old != nil {
+		a.mu.Lock()
+		for _, t := range old.Tracks { // only read: the pages may be reading it too
+			if t.Album != nil && t.Album.ID != "" && albums[t.Album.ID] == nil {
+				albums[t.Album.ID] = t.Album
+			}
+		}
+		a.mu.Unlock()
+	}
 	err := func() error {
 		c, err := a.client(ctx)
 		if err != nil {
@@ -118,6 +130,7 @@ func (a *app) fetchList(kind string) {
 				if err != nil {
 					return err
 				}
+				shareAlbums(p.Items, albums)
 				fresh.Tracks = append(fresh.Tracks, p.Items...)
 				n, total = len(p.Items), p.Total
 			case "artists":
@@ -166,10 +179,115 @@ func (a *app) fetchList(kind string) {
 		return
 	}
 	os.MkdirAll(filepath.Dir(a.listPath(kind)), 0o755)
-	b, _ := json.Marshal(fresh) // not indented: a big library's liked songs run to megabytes
-	if err := q2.WriteFile(a.listPath(kind), b); err != nil {
+	if err := writeList(a.listPath(kind), &fresh); err != nil {
 		log.Printf("save list %s: %v", kind, err)
 	}
+}
+
+// shareAlbums points tracks of one album at one record of it, seen's, so a big library's liked
+// songs keep each album once in memory, not once per song.
+func shareAlbums(ts []qobuz.Track, seen map[qobuz.ID]*qobuz.Album) {
+	for i := range ts {
+		al := ts[i].Album
+		if al == nil || al.ID == "" {
+			continue
+		}
+		if kept, ok := seen[al.ID]; ok {
+			ts[i].Album = kept
+		} else {
+			seen[al.ID] = al
+		}
+	}
+}
+
+// writeList puts a list on the card an item at a time: a big library's liked songs run to
+// megabytes, which never sit in one buffer. The file is favs as JSON.
+func writeList(path string, l *favs) error {
+	return q2.WriteWith(path, func(f io.Writer) error {
+		w := bufio.NewWriterSize(f, 64<<10)
+		at, _ := json.Marshal(l.At)
+		fmt.Fprintf(w, `{"at":%s`, at)
+		writeItems(w, "albums", l.Albums)
+		writeItems(w, "tracks", l.Tracks)
+		writeItems(w, "artists", l.Artists)
+		writeItems(w, "playlists", l.Playlists)
+		w.WriteString("}\n")
+		return w.Flush()
+	})
+}
+
+func writeItems[T any](w *bufio.Writer, name string, items []T) {
+	if len(items) == 0 {
+		return
+	}
+	fmt.Fprintf(w, `,%q:[`, name)
+	for i := range items {
+		if i > 0 {
+			w.WriteByte(',')
+		}
+		b, _ := json.Marshal(&items[i])
+		w.Write(b)
+	}
+	w.WriteByte(']')
+}
+
+// readList is writeList's file read back an item at a time, its liked songs sharing their albums.
+func readList(path string) (favs, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return favs{}, false
+	}
+	defer f.Close()
+	var l favs
+	dec := json.NewDecoder(bufio.NewReaderSize(f, 64<<10))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return favs{}, false
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return favs{}, false
+		}
+		switch key {
+		case "at":
+			err = dec.Decode(&l.At)
+		case "albums":
+			err = readItems(dec, &l.Albums)
+		case "tracks":
+			err = readItems(dec, &l.Tracks)
+		case "artists":
+			err = readItems(dec, &l.Artists)
+		case "playlists":
+			err = readItems(dec, &l.Playlists)
+		default:
+			var skip json.RawMessage
+			err = dec.Decode(&skip)
+		}
+		if err != nil {
+			return favs{}, false
+		}
+	}
+	shareAlbums(l.Tracks, map[qobuz.ID]*qobuz.Album{})
+	return l, true
+}
+
+func readItems[T any](dec *json.Decoder, out *[]T) error {
+	t, err := dec.Token()
+	if err != nil || t == nil { // null: none
+		return err
+	}
+	if t != json.Delim('[') {
+		return errors.New("not a list")
+	}
+	for dec.More() {
+		var x T
+		if err := dec.Decode(&x); err != nil {
+			return err
+		}
+		*out = append(*out, x)
+	}
+	_, err = dec.Token()
+	return err
 }
 
 // load is something fetched when opened (an album, a playlist's tracks, an artist, a search).

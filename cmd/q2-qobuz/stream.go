@@ -42,6 +42,7 @@ type stream struct {
 	list     []entry
 	names    []string // each track's file name in dir
 	next     int      // the next to fetch
+	gone     int      // tracks before this one are deleted
 	playing  int      // the one the Q2 plays, -1 before it plays one
 	fetching bool
 	failed   int    // tracks left out: Qobuz wouldn't send them
@@ -213,8 +214,8 @@ func (a *app) runStream(ctx context.Context, s *stream) {
 		}
 		// Tracks well behind the one playing go.
 		s.mu.Lock()
-		for i := 0; i < s.playing-streamKeep; i++ {
-			os.Remove(filepath.Join(s.dir, s.names[i]))
+		for ; s.gone < s.playing-streamKeep; s.gone++ {
+			os.Remove(filepath.Join(s.dir, s.names[s.gone]))
 		}
 		finished := s.next >= len(s.list)
 		s.mu.Unlock()

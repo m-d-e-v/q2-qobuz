@@ -12,7 +12,8 @@ downloads. Nothing is flashed for it.
                ELF flag the Q2's kernel requires and Go doesn't, and writes the ZIP
   launcher.sh  installed as .qobuz/run: q2-qobuz copied to /tmp and run there at nice 10 in a
                restart loop
-  q2app        name=Qobuz, search=Search Qobuz, qr=0 (the QR code opens from a row)
+  q2app        name=Qobuz, search=Search Qobuz, qr=0 (the QR code opens from a row); the app adds
+               goto=1 or goto=0 from its setting as it starts, so an update never undoes the setting
   icon.png, icon-40.png
                Streaming's row icon, 52 px and 40 px: a Q in white on near-black
   test_launcher.py
@@ -30,7 +31,8 @@ nothing to download) ends it; a TERM stops it, keeping a download under way to r
   /tmp/q2-qobuz.sock         datagrams: q quits
   /tmp/q2-qobuz.browse.sock  Q2SPOT/1 for the Q2's page (cmd/q2-qobuz/device.go lists the levels)
   port 8300                  the phone page (the next free one if taken)
-  /mnt/data/q2-qobuz/        the sign-in, in the Q2's own storage (-private)
+  .qobuz/userdata/           the sign-in (-private); 0.8 and earlier kept it in /mnt/data/q2-qobuz/,
+                             which uid 1000 (Q2 Pod 2.0.6+) can't write, and one readable there is moved over
 
 Qobuz
 -----
